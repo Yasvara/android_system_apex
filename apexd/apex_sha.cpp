@@ -17,12 +17,12 @@
 #include "apex_sha.h"
 
 #include <android-base/logging.h>
-#include <openssl/sha.h>
+#include <apexd_rs.h>
 
-#include <fstream>
-#include <sstream>
-
-static constexpr const int kBufSize = 1024;
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <string>
 
 using android::base::Error;
 using android::base::Result;
@@ -32,60 +32,26 @@ namespace apex {
 
 Result<std::string> CalculateSha512(const std::string& path) {
   LOG(DEBUG) << "Calculating SHA512 of " << path;
-  SHA512_CTX ctx;
-  SHA512_Init(&ctx);
-  std::ifstream apex(path, std::ios::binary);
-  if (!apex) {
-    return Error() << "Failed to open " << path;
+  std::array<char, 128> hex{};
+  int32_t rc = apexd_rs_sha512_file_hex(
+      reinterpret_cast<const uint8_t*>(path.data()), path.size(),
+      reinterpret_cast<uint8_t*>(hex.data()), hex.size());
+  if (rc != 128) {
+    return Error(-rc) << "Failed to calculate SHA512 of " << path;
   }
-  char buf[kBufSize];
-  while (apex.good()) {
-    apex.read(buf, kBufSize);
-    std::streamsize bytes_read = apex.gcount();
-    if (bytes_read > 0) {
-      SHA512_Update(&ctx, buf, bytes_read);
-    }
-  }
-  if (apex.fail() && !apex.eof()) {
-    return Error() << "Failed to read " << path;
-  }
-  uint8_t hash[SHA512_DIGEST_LENGTH];
-  SHA512_Final(hash, &ctx);
-  std::stringstream ss;
-  ss << std::hex;
-  for (int i = 0; i < SHA512_DIGEST_LENGTH; i++) {
-    ss << std::setw(2) << std::setfill('0') << static_cast<int>(hash[i]);
-  }
-  return ss.str();
+  return std::string(hex.data(), hex.size());
 }
 
 Result<std::string> CalculateSha256(const std::string& path) {
   LOG(DEBUG) << "Calculating SHA256 of " << path;
-  SHA256_CTX ctx;
-  SHA256_Init(&ctx);
-  std::ifstream apex(path, std::ios::binary);
-  if (!apex) {
-    return Error() << "Failed to open " << path;
+  std::array<char, 64> hex{};
+  int32_t rc = apexd_rs_sha256_file_hex(
+      reinterpret_cast<const uint8_t*>(path.data()), path.size(),
+      reinterpret_cast<uint8_t*>(hex.data()), hex.size());
+  if (rc != 64) {
+    return Error(-rc) << "Failed to calculate SHA256 of " << path;
   }
-  char buf[kBufSize];
-  while (apex.good()) {
-    apex.read(buf, kBufSize);
-    std::streamsize bytes_read = apex.gcount();
-    if (bytes_read > 0) {
-      SHA256_Update(&ctx, buf, bytes_read);
-    }
-  }
-  if (apex.fail() && !apex.eof()) {
-    return Error() << "Failed to read " << path;
-  }
-  uint8_t hash[SHA256_DIGEST_LENGTH];
-  SHA256_Final(hash, &ctx);
-  std::stringstream ss;
-  ss << std::hex;
-  for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-    ss << std::setw(2) << std::setfill('0') << static_cast<int>(hash[i]);
-  }
-  return ss.str();
+  return std::string(hex.data(), hex.size());
 }
 
 }  // namespace apex

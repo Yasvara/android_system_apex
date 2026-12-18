@@ -19,11 +19,12 @@
 #include <android-base/file.h>
 #include <android-base/result.h>
 #include <android-base/unique_fd.h>
+#include <apexd_rs.h>
 #include <verity/hash_tree_builder.h>
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
-#include <iomanip>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -31,7 +32,6 @@
 #include "apex_file.h"
 #include "apexd_utils.h"
 
-using android::base::Dirname;
 using android::base::ErrnoError;
 using android::base::Error;
 using android::base::ReadFully;
@@ -43,19 +43,18 @@ namespace apex {
 
 namespace {
 
-uint8_t HexToBin(char h) {
-  if (h >= 'A' && h <= 'H') return h - 'A' + 10;
-  if (h >= 'a' && h <= 'h') return h - 'a' + 10;
-  return h - '0';
-}
-
-std::vector<uint8_t> HexToBin(const std::string& hex) {
-  std::vector<uint8_t> bin;
-  bin.reserve(hex.size() / 2);
-  for (size_t i = 0; i + 1 < hex.size(); i += 2) {
-    uint8_t c = (HexToBin(hex[i]) << 4) + HexToBin(hex[i + 1]);
-    bin.push_back(c);
+Result<std::vector<uint8_t>> HexToBin(const std::string& hex) {
+  if (hex.empty()) {
+    return std::vector<uint8_t>{};
   }
+  std::vector<uint8_t> bin(hex.size() / 2);
+  int32_t rc = apexd_rs_hex_to_bytes(
+      reinterpret_cast<const uint8_t*>(hex.data()), hex.size(), bin.data(),
+      bin.size());
+  if (rc < 0) {
+    return Error(-rc) << "Invalid hex string";
+  }
+  bin.resize(static_cast<size_t>(rc));
   return bin;
 }
 
@@ -79,6 +78,42 @@ Result<void> VerifyVerityRootDigest(const ApexFile& apex) {
 
   auto block_size = verity_data.desc->hash_block_size;
   auto image_size = verity_data.desc->image_size;
+  auto salt_bin = OR_RETURN(HexToBin(verity_data.salt));
+  auto golden_digest = OR_RETURN(HexToBin(verity_data.root_digest));
+
+  // Fast path: ARMv9.2 hardware SHA-256 + 256 KiB batched pread Merkle verifier
+  // in libapexd_rs for standard dm-verity SHA-256 images.
+  if (verity_data.hash_algorithm == "sha256" && golden_digest.size() == 32) {
+    std::array<uint8_t, 32> actual_root{};
+    int32_t rc = apexd_rs_verify_merkle_sha256(
+        fd.get(), static_cast<uint64_t>(apex.GetImageOffset().value()),
+        static_cast<uint64_t>(image_size), static_cast<uint32_t>(block_size),
+        salt_bin.empty() ? nullptr : salt_bin.data(), salt_bin.size(),
+        golden_digest.data(), golden_digest.size(), actual_root.data());
+    if (rc == 0) {
+      return {};
+    }
+    if (rc == -EIO) {
+      std::array<char, 64> hex_buf{};
+      int32_t hex_len = apexd_rs_bytes_to_hex(
+          actual_root.data(), actual_root.size(),
+          reinterpret_cast<uint8_t*>(hex_buf.data()), hex_buf.size(), false);
+      std::string calculated_digest_hex =
+          hex_len == 64 ? std::string(hex_buf.data(), 64)
+                        : BytesToHex(actual_root.data(), actual_root.size());
+      auto block_count_total = block_size > 0 ? (image_size / block_size) : 0;
+      return Error() << "Root digest mismatch for " << path
+                     << " (apex_name: " << apex_name << "). "
+                     << "Expected (golden): " << verity_data.root_digest << ", "
+                     << "Actual (calculated): " << calculated_digest_hex << ". "
+                     << "Hash algorithm: " << verity_data.hash_algorithm << ", "
+                     << "Block size: " << block_size << ", "
+                     << "Block count: " << block_count_total;
+    }
+    return Error(-rc) << "Failed to verify SHA-256 Merkle root for " << path
+                      << " (apex_name: " << apex_name << ")";
+  }
+
   auto hash_fn = HashTreeBuilder::HashFunction(verity_data.hash_algorithm);
   if (hash_fn == nullptr) {
     return Error() << "Unsupported hash algorithm "
@@ -86,7 +121,7 @@ Result<void> VerifyVerityRootDigest(const ApexFile& apex) {
                    << " for " << path << " (apex_name: " << apex_name << ")";
   }
   auto builder = std::make_unique<HashTreeBuilder>(block_size, hash_fn);
-  if (!builder->Initialize(image_size, HexToBin(verity_data.salt))) {
+  if (!builder->Initialize(image_size, salt_bin)) {
     return Error() << "Invalid image size " << image_size
                    << " for " << path << " (apex_name: " << apex_name << ")";
   }
@@ -115,7 +150,6 @@ Result<void> VerifyVerityRootDigest(const ApexFile& apex) {
                    << " (apex_name: " << apex_name << ")";
   }
 
-  auto golden_digest = HexToBin(verity_data.root_digest);
   auto digest = builder->root_hash();
   // This returns zero-padded digest.
   // resize() it to compare with golden digest,

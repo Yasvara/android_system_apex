@@ -1,0 +1,41 @@
+// Copyright (C) 2026 Yasvara OS
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_headers {
+    name: "libapexd_rs_headers",
+    export_include_dirs: ["include"],
+    host_supported: true,
+    recovery_available: true,
+    target: {
+        darwin: {
+            enabled: false,
+        },
+    },
+}
+
+rust_ffi_static {
+    name: "libapexd_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "apexd_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    host_supported: true,
+    vendor_available: false,
+    target: {
+        darwin: {
+            enabled: false,
+        },
+    },
+}
+
+rust_test_host {
+    name: "libapexd_rs_test",
+    crate_name: "apexd_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    test_suites: ["general-tests"],
+}

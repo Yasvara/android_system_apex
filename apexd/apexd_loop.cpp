@@ -19,6 +19,7 @@
 #include "apexd_loop.h"
 
 #include <ApexProperties.sysprop.h>
+#include <apexd_rs.h>
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/parseint.h>
@@ -84,51 +85,13 @@ void LoopbackDeviceUniqueFd::MaybeCloseBad() {
 // is a better choice than Kyber because it does not throttle I/O and because it
 // requires fewer CPU cycles.
 Result<void> ConfigureScheduler(const std::string& device_path) {
-  // If the system default is okay, then let's skip configuration for other loop
-  // devices.
-  [[clang::no_destroy]] static std::atomic<bool> skip_config{false};
-  if (skip_config.load(std::memory_order_relaxed)) {
-    return {};
-  }
-
   ATRACE_NAME("ConfigureScheduler");
-  if (!StartsWith(device_path, "/dev/")) {
-    return Error() << "Invalid argument " << device_path;
+  int32_t rc = apexd_rs_loop_configure_scheduler(
+      reinterpret_cast<const uint8_t*>(device_path.data()), device_path.size());
+  if (rc != 0) {
+    return Error(-rc) << "Failed to configure scheduler for " << device_path;
   }
-
-  const std::string device_name = Basename(device_path);
-
-  const std::string sysfs_path =
-      StrCat("/sys/block/", device_name, "/queue/scheduler");
-  unique_fd sysfs_fd(open(sysfs_path.c_str(), O_RDWR | O_CLOEXEC));
-  if (sysfs_fd.get() == -1) {
-    return ErrnoError() << "Failed to open " << sysfs_path;
-  }
-
-  std::string cur_sched_str;
-  if (!ReadFdToString(sysfs_fd, &cur_sched_str)) {
-    return ErrnoError() << "Failed to read " << sysfs_path;
-  }
-
-  // Don't try to write sysfs if it's none/noop to avoid unnecessary locking
-  // overhead in kernel
-  if (cur_sched_str.find("[none]") != std::string::npos ||
-      cur_sched_str.find("[noop]") != std::string::npos) {
-    // Remember this because other loop devices will be same
-    skip_config.store(true, std::memory_order_relaxed);
-    return {};
-  }
-
-  // Kernels before v4.1 only support 'noop'. Kernels [v4.1, v5.0) support
-  // 'noop' and 'none'. Kernels v5.0 and later only support 'none'.
-  static constexpr const std::array<std::string_view, 2> kNoScheduler = {
-      "none", "noop"};
-  for (const std::string_view& scheduler : kNoScheduler) {
-    if (WriteStringToFd(scheduler, sysfs_fd)) {
-      return {};
-    }
-  }
-  return ErrnoError() << "Failed to write to " << sysfs_path;
+  return {};
 }
 
 // Return the parent device of a partition. Converts e.g. "sda26" into "sda".
