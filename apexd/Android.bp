@@ -129,24 +129,22 @@ aidl_interface {
     },
 }
 
-cc_binary {
+rust_binary {
     name: "apexd",
-    defaults: [
-        "apex_flags_defaults",
-        "libapex-deps",
-        "libapexd-deps",
-        "libapexservice-deps",
-        "libapexd_metrics_stats-deps",
-    ],
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "apexd",
+    edition: "2021",
     srcs: [
-        "apexd_main.cpp",
+        "rust/src/bin/apexd.rs",
     ],
-    static_libs: [
-        "libapex",
-        "libapexd_checkpoint_vold",
-        "libapexd_metrics_stats",
-        "libapexd",
-        "libapexservice",
+    prefer_rlib: true,
+    rustlibs: [
+        "libapexd_rs_rlib",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libselinux",
+        "liblog",
     ],
     required: [
         "apexd-lsof.sh",

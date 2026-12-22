@@ -2,9 +2,9 @@
 //! (`system/apex/apexd/rust/src/sha512_fast.rs`).
 //!
 //! Designed for Poco F7 (`onyx` / SM8735, Cortex-A720 + Cortex-X4, ARMv9.2)
-//! and portable host builds (`x86_64-unknown-linux-gnu`), replacing the 1 KiB
-//! `std::ifstream` + `std::stringstream` path in AOSP `apex_sha.cpp` with
-//! 256 KiB buffered streaming I/O and 8-way unrolled 64-bit compression.
+//! with ARMv8.2 `+sha3` hardware acceleration (`sha512h`/`sha512h2`/`sha512su0`/`sha512su1`,
+//! strictly zero SVE/SVE2) and 8-way unrolled 64-bit portable scalar fallback
+//! for host builds (`x86_64-unknown-linux-gnu`) and non-`+sha3` targets.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -83,6 +83,42 @@ impl Default for Sha512 {
     }
 }
 
+/// Public streaming SHA-512 hasher for pure-Rust `apexd` callers.
+#[derive(Clone)]
+pub struct Sha512Hasher {
+    inner: Sha512,
+}
+
+impl Default for Sha512Hasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha512Hasher {
+    /// Creates a new SHA-512 hasher initialized to the FIPS 180-4 IV.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            inner: Sha512::new(),
+        }
+    }
+
+    /// Feeds `data` into the running SHA-512 state.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Applies FIPS 180-4 padding and returns the 64-byte SHA-512 digest.
+    #[inline]
+    pub fn finalize(self) -> [u8; 64] {
+        self.inner.finalize()
+    }
+}
+
+#[cfg(any(not(all(target_arch = "aarch64", target_feature = "sha3")), test))]
 macro_rules! sha512_round {
     ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
         let s1 = $e.rotate_right(14) ^ $e.rotate_right(18) ^ $e.rotate_right(41);
@@ -100,8 +136,9 @@ macro_rules! sha512_round {
     }};
 }
 
+#[cfg(any(not(all(target_arch = "aarch64", target_feature = "sha3")), test))]
 #[inline(always)]
-fn compress(state: &mut [u64; 8], block: &[u8; BLOCK_SIZE]) {
+fn compress_scalar(state: &mut [u64; 8], block: &[u8; BLOCK_SIZE]) {
     let mut w = [0u64; 80];
 
     // Load 16 big-endian 64-bit message words.
@@ -149,6 +186,179 @@ fn compress(state: &mut [u64; 8], block: &[u8; BLOCK_SIZE]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+mod hw_sha512 {
+    use super::{BLOCK_SIZE, K};
+    use core::arch::aarch64::{
+        uint64x2_t, vaddq_u64, vextq_u8, vld1q_u64, vreinterpretq_u64_u8, vreinterpretq_u8_u64,
+        vst1q_u64,
+    };
+    #[cfg(target_endian = "little")]
+    use core::arch::aarch64::{vld1q_u8, vrev64q_u8};
+
+    #[inline(always)]
+    unsafe fn ext8(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        vreinterpretq_u64_u8(vextq_u8::<8>(
+            vreinterpretq_u8_u64(a),
+            vreinterpretq_u8_u64(b),
+        ))
+    }
+
+    #[inline(always)]
+    unsafe fn load_be_u64x2(ptr: *const u8) -> uint64x2_t {
+        #[cfg(target_endian = "little")]
+        {
+            vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(ptr)))
+        }
+        #[cfg(target_endian = "big")]
+        {
+            vld1q_u64(ptr.cast::<u64>())
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn sha512su0(w0: uint64x2_t, w1: uint64x2_t) -> uint64x2_t {
+        let mut out = w0;
+        core::arch::asm!(
+            "sha512su0 {0:v}.2d, {1:v}.2d",
+            inout(vreg) out,
+            in(vreg) w1,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn sha512su1(w0: uint64x2_t, w14: uint64x2_t, w9: uint64x2_t) -> uint64x2_t {
+        let mut out = w0;
+        core::arch::asm!(
+            "sha512su1 {0:v}.2d, {1:v}.2d, {2:v}.2d",
+            inout(vreg) out,
+            in(vreg) w14,
+            in(vreg) w9,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn sha512h(gh: uint64x2_t, fg: uint64x2_t, de: uint64x2_t) -> uint64x2_t {
+        let mut out = gh;
+        core::arch::asm!(
+            "sha512h {0:q}, {1:q}, {2:v}.2d",
+            inout(vreg) out,
+            in(vreg) fg,
+            in(vreg) de,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn sha512h2(t1: uint64x2_t, cd: uint64x2_t, ab: uint64x2_t) -> uint64x2_t {
+        let mut out = t1;
+        core::arch::asm!(
+            "sha512h2 {0:q}, {1:q}, {2:v}.2d",
+            inout(vreg) out,
+            in(vreg) cd,
+            in(vreg) ab,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    /// ARMv8.2 `+sha3` hardware SHA-512 block compression (Cortex-A720/X4, zero SVE).
+    #[target_feature(enable = "sha3")]
+    pub unsafe fn compress_hw(state: &mut [u64; 8], block: &[u8; BLOCK_SIZE]) {
+        let ab0 = vld1q_u64(state.as_ptr());
+        let cd0 = vld1q_u64(state.as_ptr().add(2));
+        let ef0 = vld1q_u64(state.as_ptr().add(4));
+        let gh0 = vld1q_u64(state.as_ptr().add(6));
+
+        let mut h = [ab0, cd0, ef0, gh0];
+
+        let bptr = block.as_ptr();
+        let mut m = [
+            load_be_u64x2(bptr),
+            load_be_u64x2(bptr.add(16)),
+            load_be_u64x2(bptr.add(32)),
+            load_be_u64x2(bptr.add(48)),
+            load_be_u64x2(bptr.add(64)),
+            load_be_u64x2(bptr.add(80)),
+            load_be_u64x2(bptr.add(96)),
+            load_be_u64x2(bptr.add(112)),
+        ];
+
+        // 40 pairs of rounds = 80 FIPS 180-4 SHA-512 rounds.
+        let mut pair = 0usize;
+        while pair < 40 {
+            let k_vec = vld1q_u64(K.as_ptr().add(pair * 2));
+            let wk = vaddq_u64(k_vec, m[0]);
+            let wk_swap = ext8(wk, wk);
+
+            let fg = ext8(h[2], h[3]);
+            let de = ext8(h[1], h[2]);
+            let t1_in = vaddq_u64(h[3], wk_swap);
+
+            // Schedule next two message words for rounds 16..80.
+            if pair < 32 {
+                let s0 = sha512su0(m[0], m[1]);
+                let m9_10 = ext8(m[4], m[5]);
+                let next_w = sha512su1(s0, m[7], m9_10);
+                m[0] = m[1];
+                m[1] = m[2];
+                m[2] = m[3];
+                m[3] = m[4];
+                m[4] = m[5];
+                m[5] = m[6];
+                m[6] = m[7];
+                m[7] = next_w;
+            } else {
+                let cur = m[0];
+                m[0] = m[1];
+                m[1] = m[2];
+                m[2] = m[3];
+                m[3] = m[4];
+                m[4] = m[5];
+                m[5] = m[6];
+                m[6] = m[7];
+                m[7] = cur;
+            }
+
+            let t1 = sha512h(t1_in, fg, de);
+            let new_ef = vaddq_u64(h[1], t1);
+            let new_ab = sha512h2(t1, h[1], h[0]);
+
+            let old_ab = h[0];
+            let old_ef = h[2];
+            h[0] = new_ab;
+            h[1] = old_ab;
+            h[2] = new_ef;
+            h[3] = old_ef;
+
+            pair += 1;
+        }
+
+        vst1q_u64(state.as_mut_ptr(), vaddq_u64(h[0], ab0));
+        vst1q_u64(state.as_mut_ptr().add(2), vaddq_u64(h[1], cd0));
+        vst1q_u64(state.as_mut_ptr().add(4), vaddq_u64(h[2], ef0));
+        vst1q_u64(state.as_mut_ptr().add(6), vaddq_u64(h[3], gh0));
+    }
+}
+
+#[inline(always)]
+fn compress(state: &mut [u64; 8], block: &[u8; BLOCK_SIZE]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+    {
+        // SAFETY: `aarch64` with `sha3` target feature is verified at compile time.
+        unsafe { hw_sha512::compress_hw(state, block) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+    {
+        compress_scalar(state, block);
+    }
 }
 
 impl Sha512 {
@@ -228,6 +438,12 @@ pub fn sha512_bytes(data: &[u8]) -> [u8; DIGEST_SIZE] {
     let mut hasher = Sha512::new();
     hasher.update(data);
     hasher.finalize()
+}
+
+/// Computes the raw 64-byte SHA-512 digest of an in-memory byte slice.
+#[inline]
+pub fn sha512_digest(data: &[u8]) -> [u8; 64] {
+    sha512_bytes(data)
 }
 
 /// Encodes a 64-byte SHA-512 digest into 128 lowercase ASCII hexadecimal bytes.
@@ -374,7 +590,7 @@ mod tests {
 
     #[test]
     fn nist_vector_empty() {
-        let digest = sha512_bytes(b"");
+        let digest = sha512_digest(b"");
         let hex = digest_to_hex(&digest);
         assert_eq!(
             &hex[..],
@@ -385,7 +601,7 @@ mod tests {
 
     #[test]
     fn nist_vector_abc() {
-        let digest = sha512_bytes(b"abc");
+        let digest = sha512_digest(b"abc");
         let hex = digest_to_hex(&digest);
         assert_eq!(
             &hex[..],
@@ -400,7 +616,7 @@ mod tests {
                     ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
         assert_eq!(msg.len(), 112);
 
-        let digest = sha512_bytes(msg);
+        let digest = sha512_digest(msg);
         let hex = digest_to_hex(&digest);
         assert_eq!(
             &hex[..],
@@ -408,12 +624,23 @@ mod tests {
               501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
         );
 
-        // Verify incremental chunked updates match single-shot hashing.
-        let mut hasher = Sha512::new();
+        // Verify incremental chunked updates match single-shot hashing via Sha512Hasher.
+        let mut hasher = Sha512Hasher::new();
         for chunk in msg.chunks(7) {
             hasher.update(chunk);
         }
         assert_eq!(hasher.finalize(), digest);
+    }
+
+    #[test]
+    fn sha512_hasher_large_multiblock() {
+        let data = vec![b'a'; 1000];
+        let single = sha512_digest(&data);
+        let mut h = Sha512Hasher::new();
+        h.update(&data[..127]);
+        h.update(&data[127..256]);
+        h.update(&data[256..]);
+        assert_eq!(h.finalize(), single);
     }
 
     #[test]

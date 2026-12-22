@@ -32,6 +32,28 @@ rust_ffi_static {
     },
 }
 
+rust_library_rlib {
+    name: "libapexd_rs_rlib",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "apexd_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    host_supported: true,
+    vendor_available: false,
+    target: {
+        android: {
+            shared_libs: [
+                "libbinder_ndk",
+                "libselinux",
+                "liblog",
+            ],
+        },
+        darwin: {
+            enabled: false,
+        },
+    },
+}
+
 rust_test_host {
     name: "libapexd_rs_test",
     crate_name: "apexd_rs",
